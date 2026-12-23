@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { EEGDevice, ConnectionStatus, DeviceType } from '../../core/types';
 import { createDevice } from '../../core/DeviceManager';
-import type { Subscription } from 'rxjs';
+import { Subscription } from 'rxjs';
 
 interface UseDeviceReturn {
   device: EEGDevice | null;
@@ -19,13 +19,30 @@ export function useDevice(): UseDeviceReturn {
   const [focus, setFocus] = useState(0);
   const [calm, setCalm] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const subscriptions = useRef<Subscription[]>([]);
+  const subscriptions = useRef<Subscription | null>(null);
 
-  // Clean up subscriptions when device changes or unmounts
+  // Each effect owns only the streams for its committed device.
   useEffect(() => {
+    if (!device) return;
+
+    const active = new Subscription();
+    subscriptions.current = active;
+
+    try {
+      active.add(device.status().subscribe(setStatus));
+      active.add(device.focus().subscribe(setFocus));
+      active.add(device.calm().subscribe(setCalm));
+    } catch (err) {
+      active.unsubscribe();
+      setError(err instanceof Error ? err.message : 'Connection failed');
+      setStatus('error');
+    }
+
     return () => {
-      subscriptions.current.forEach((s) => s.unsubscribe());
-      subscriptions.current = [];
+      active.unsubscribe();
+      if (subscriptions.current === active) {
+        subscriptions.current = null;
+      }
     };
   }, [device]);
 
@@ -33,21 +50,10 @@ export function useDevice(): UseDeviceReturn {
     async (type: DeviceType, deviceId?: string, credentials?: Record<string, unknown>) => {
       try {
         setError(null);
+        setStatus('connecting');
         const dev = createDevice(type, deviceId);
         await dev.connect(credentials);
         setDevice(dev);
-
-        // Subscribe to status
-        const statusSub = dev.status().subscribe((s) => setStatus(s));
-        subscriptions.current.push(statusSub);
-
-        // Subscribe to focus
-        const focusSub = dev.focus().subscribe((f) => setFocus(f));
-        subscriptions.current.push(focusSub);
-
-        // Subscribe to calm
-        const calmSub = dev.calm().subscribe((c) => setCalm(c));
-        subscriptions.current.push(calmSub);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Connection failed');
         setStatus('error');
@@ -57,8 +63,8 @@ export function useDevice(): UseDeviceReturn {
   );
 
   const disconnect = useCallback(async () => {
-    subscriptions.current.forEach((s) => s.unsubscribe());
-    subscriptions.current = [];
+    subscriptions.current?.unsubscribe();
+    subscriptions.current = null;
     if (device) {
       await device.disconnect();
     }
